@@ -13,6 +13,7 @@ use sync_wrapper::SyncStream;
 
 use crate::{
     Code, CompressionEncoding, Status, Streaming,
+    batch::batch_messages,
     client::BoxBody,
     codec::{Decoder, Encoder},
     timeout::KnownError,
@@ -265,7 +266,7 @@ pub(crate) fn create_encode_response_body<T: Encoder>(
         yield Ok(Frame::trailers(status.to_headers()));
     };
 
-    BodyExt::boxed(StreamBody::new(SyncStream::new(stream))).into()
+    batch_messages(BodyExt::boxed(StreamBody::new(SyncStream::new(stream)))).into()
 }
 
 /// The error that ended a streaming request before its end, shared between
@@ -319,7 +320,7 @@ pub(crate) fn create_encode_request_body<T: Encoder>(
         }
     };
 
-    BodyExt::boxed(StreamBody::new(SyncStream::new(stream))).into()
+    batch_messages(BodyExt::boxed(StreamBody::new(SyncStream::new(stream)))).into()
 }
 
 /// Encodes the only message of a non-client-streaming request into a complete
@@ -690,10 +691,14 @@ mod tests {
             usize::MAX,
         ))
         .await;
-        assert_eq!(frames.len(), 3);
-        assert_eq!(frames[0].as_ref().unwrap().data_ref(), Some(&i32_frame(1)));
-        assert_eq!(frames[1].as_ref().unwrap().data_ref(), Some(&i32_frame(2)));
-        assert_eq!(grpc_status(&frames[2]), ("0", None));
+        assert_eq!(frames.len(), 2);
+        // Both were ready.
+        let messages = [i32_frame(1), i32_frame(2)].concat();
+        assert_eq!(
+            frames[0].as_ref().unwrap().data_ref(),
+            Some(&Bytes::from(messages))
+        );
+        assert_eq!(grpc_status(&frames[1]), ("0", None));
     }
 
     /// A message that fails to encode ends a response with that error in the
