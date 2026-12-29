@@ -2,6 +2,7 @@ use std::{
     io::Error as IoError,
     sync::{Arc, Mutex},
     task::Poll,
+    time::Duration,
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -10,6 +11,7 @@ use http_body_util::{BodyExt, StreamBody};
 use hyper::{HeaderMap, body::Frame};
 use poem::Body;
 use sync_wrapper::SyncStream;
+use tokio::time::{Instant, timeout_at};
 
 use crate::{
     Code, CompressionEncoding, Status, Streaming,
@@ -17,6 +19,7 @@ use crate::{
     client::BoxBody,
     codec::{Decoder, Encoder},
     timeout::KnownError,
+    transport_error::{request_body_error, response_body_error},
 };
 
 /// The default limit on the size of a received message, as in the other gRPC
@@ -211,7 +214,7 @@ pub(crate) fn create_decode_request_body<T: Decoder>(
         let mut frame_decoder = DataFrameDecoder::new(compression, max_message_size);
 
         loop {
-            match body.frame().await.transpose().map_err(Status::from_std_error)? {
+            match body.frame().await.transpose().map_err(request_body_error)? {
                 Some(frame) => {
                     if let Ok(data) = frame.into_data() {
                         frame_decoder.put_slice(data);
@@ -355,29 +358,36 @@ pub(crate) async fn create_encode_unary_request_body<T: Encoder>(
 /// the connection after too many resets.
 const MAX_DISCARDED_BYTES: usize = 64 * 1024;
 
-/// Reads and discards the rest of `body`, up to [`MAX_DISCARDED_BYTES`].
-///
-/// It is not bounded in time: a peer that stalls before ending the body delays
-/// the error until the call's own timeout, if any.
+/// How long the client reads a response body past an error. The server may
+/// never end it, e.g. while it waits for more messages of a streaming request.
+const MAX_DISCARD_TIME: Duration = Duration::from_secs(1);
+
+/// Reads and discards the rest of `body`, up to [`MAX_DISCARDED_BYTES`] and
+/// for up to [`MAX_DISCARD_TIME`].
 pub(crate) async fn discard_body(body: Body) {
     let mut body: BoxBody = body.into();
-    let mut discarded = 0;
-    while let Some(Ok(frame)) = body.frame().await {
-        if let Ok(data) = frame.into_data() {
-            discarded += data.len();
-            if discarded > MAX_DISCARDED_BYTES {
-                break;
+    let discard = async {
+        let mut discarded = 0;
+        while let Some(Ok(frame)) = body.frame().await {
+            if let Ok(data) = frame.into_data() {
+                discarded += data.len();
+                if discarded > MAX_DISCARDED_BYTES {
+                    break;
+                }
             }
         }
-    }
+    };
+    let _ = tokio::time::timeout(MAX_DISCARD_TIME, discard).await;
 }
 
 /// Decodes the only message of a non-server-streaming response.
 ///
 /// The body is read up to the trailers even after an error, since the status
-/// is only known from them and dropping the body early resets the stream. A
-/// non-OK status in the trailers takes precedence over errors found locally,
-/// which are stored in `known_error` in the meantime.
+/// is only known from them and dropping the body early resets the stream, but
+/// then only for up to [`MAX_DISCARD_TIME`]. A non-OK status in the trailers
+/// takes precedence over errors found locally, which take precedence over the
+/// response breaking off. Until then, they are stored in
+/// `known_error`.
 pub(crate) async fn decode_single_response_message<T: Decoder>(
     mut decoder: T,
     headers: &HeaderMap,
@@ -399,13 +409,27 @@ pub(crate) async fn decode_single_response_message<T: Decoder>(
     let mut frame_decoder = DataFrameDecoder::new(compression, max_message_size);
     let mut result: Option<Result<T::Item, Status>> = None;
     let mut discarded = 0;
+    let mut discard_deadline = None;
 
-    while let Some(frame) = body
-        .frame()
-        .await
-        .transpose()
-        .map_err(Status::from_std_error)?
-    {
+    loop {
+        let frame = if matches!(result, Some(Err(_))) {
+            let deadline =
+                *discard_deadline.get_or_insert_with(|| Instant::now() + MAX_DISCARD_TIME);
+            match timeout_at(deadline, body.frame()).await {
+                Ok(frame) => frame,
+                Err(_) => break,
+            }
+        } else {
+            body.frame().await
+        };
+        let frame = match frame {
+            Some(Ok(frame)) => frame,
+            // The code of a broken connection, `Unavailable`, would tell the
+            // caller to retry a call that has failed for another reason.
+            Some(Err(_)) if matches!(result, Some(Err(_))) => break,
+            Some(Err(err)) => return Err(response_body_error(err)),
+            None => break,
+        };
         let frame = match frame.into_data() {
             Ok(data) => {
                 if result.is_some() {
@@ -499,7 +523,7 @@ pub(crate) fn create_decode_response_body<T: Decoder>(
         let mut frame_decoder = DataFrameDecoder::new(compression, max_message_size);
         let mut status = None;
 
-        while let Some(frame) = body.frame().await.transpose().map_err(Status::from_std_error)? {
+        while let Some(frame) = body.frame().await.transpose().map_err(response_body_error)? {
             if frame.is_data() {
                 let data = frame.into_data().unwrap();
                 frame_decoder.put_slice(data);

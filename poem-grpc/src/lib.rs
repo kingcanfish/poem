@@ -39,6 +39,7 @@ mod streaming;
 #[cfg(test)]
 mod test_harness;
 mod timeout;
+mod transport_error;
 
 pub use client::{ClientBuilderError, ClientConfig, ClientConfigBuilder};
 pub use compression::CompressionEncoding;
