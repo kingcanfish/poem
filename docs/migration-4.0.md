@@ -360,7 +360,7 @@ Servers now check that a request is a gRPC one before calling the handler:
 gRPC clients already do both. Hand-written ones, such as tests building a
 `poem::Request`, may need `.content_type("application/grpc")`.
 
-### Metadata of errors
+### Metadata of errors and trailers
 
 The metadata of a `Status` now reaches the client, which finds it in the
 `Status` of the failed call. Both sides used to drop it. Review handlers that:
@@ -378,6 +378,11 @@ The metadata of a `Status` now reaches the client, which finds it in the
       .await
       .map_err(|status| status.with_metadata(Metadata::new()))?;
   ```
+
+A successful response has trailers now (`Response::trailers`). A handler that
+returns the `Response` of a call to another service passes them on, as it
+already did with the metadata. To drop them, replace them with
+`resp.with_trailers(Trailers::new())`.
 
 ## MCP server 0.4
 

@@ -39,6 +39,7 @@ mod streaming;
 #[cfg(test)]
 mod test_harness;
 mod timeout;
+mod trailers;
 mod transport_error;
 
 pub use client::{ClientBuilderError, ClientConfig, ClientConfigBuilder};
@@ -53,3 +54,4 @@ pub use route::RouteGrpc;
 pub use service::Service;
 pub use status::{Code, Status};
 pub use streaming::Streaming;
+pub use trailers::Trailers;

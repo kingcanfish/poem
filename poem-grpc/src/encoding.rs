@@ -21,10 +21,11 @@ use tokio::{
 };
 
 use crate::{
-    Code, CompressionEncoding, Status, Streaming,
+    Code, CompressionEncoding, Status, Streaming, Trailers,
     batch::batch_messages,
     client::BoxBody,
     codec::{Decoder, Encoder},
+    status::without_reserved_headers,
     timeout::KnownError,
     transport_error::{CallEnded, request_body_error, response_body_error},
 };
@@ -241,7 +242,7 @@ pub(crate) fn create_decode_request_body<T: Decoder>(
 }
 
 /// Encodes the messages of a response, followed by the trailers carrying its
-/// status.
+/// status and `trailers`, which are read at that point.
 ///
 /// An error from `stream`, or a message that fails to encode, ends the
 /// response with that error as its status: `stream` is not read any further,
@@ -251,6 +252,7 @@ pub(crate) fn create_encode_response_body<T: Encoder>(
     mut stream: Streaming<T::Item>,
     compression: Option<CompressionEncoding>,
     max_message_size: usize,
+    trailers: Trailers,
 ) -> Body {
     let stream = async_stream::stream! {
         let mut buf = BytesMut::new();
@@ -273,7 +275,10 @@ pub(crate) fn create_encode_response_body<T: Encoder>(
             }
         }
 
-        yield Ok(Frame::trailers(status.to_headers()));
+        let mut headers = without_reserved_headers(&trailers.metadata().headers);
+        // Replaces the values of a key in both.
+        headers.extend(status.to_headers());
+        yield Ok(Frame::trailers(headers));
     };
 
     batch_messages(BodyExt::boxed(StreamBody::new(SyncStream::new(stream)))).into()
@@ -417,7 +422,8 @@ pub(crate) async fn discard_body(body: Body) {
     let _ = tokio::time::timeout(MAX_DISCARD_TIME, discard).await;
 }
 
-/// Decodes the only message of a non-server-streaming response.
+/// Decodes the only message of a non-server-streaming response, and sets
+/// `trailers` if it is successful.
 ///
 /// The body is read up to the trailers even after an error, since the status
 /// is only known from them and dropping the body early resets the stream, but
@@ -432,6 +438,7 @@ pub(crate) async fn decode_single_response_message<T: Decoder>(
     compression: Option<CompressionEncoding>,
     max_message_size: usize,
     known_error: &KnownError,
+    trailers: &Trailers,
 ) -> Result<T::Item, Status> {
     // check is trailers-only
     if let Some(status) = Status::from_headers(headers)? {
@@ -498,11 +505,12 @@ pub(crate) async fn decode_single_response_message<T: Decoder>(
             Err(frame) => frame,
         };
 
-        if let Ok(trailers) = frame.into_trailers() {
-            let status = Status::from_headers(&trailers)?.ok_or_else(missing_grpc_status)?;
+        if let Ok(headers) = frame.into_trailers() {
+            let status = Status::from_headers(&headers)?.ok_or_else(missing_grpc_status)?;
             if !status.is_ok() {
                 return Err(status);
             }
+            trailers.receive(status.into_metadata());
             return match result {
                 Some(result) => result,
                 None => {
@@ -538,16 +546,20 @@ fn missing_grpc_status() -> Status {
     Status::new(Code::Unknown).with_message("missing grpc-status")
 }
 
+/// Decodes the messages of a streaming response, and sets `trailers` at its
+/// end if it is successful.
 pub(crate) fn create_decode_response_body<T: Decoder>(
     mut decoder: T,
     headers: &HeaderMap,
     body: Body,
     compression: Option<CompressionEncoding>,
     max_message_size: usize,
+    trailers: Trailers,
 ) -> Result<Streaming<T::Item>, Status> {
     // check is trailers-only
     if let Some(status) = Status::from_headers(headers)? {
         return if status.is_ok() {
+            trailers.receive(status.into_metadata());
             Ok(Streaming::new(futures_util::stream::empty()))
         } else {
             Err(status)
@@ -580,6 +592,8 @@ pub(crate) fn create_decode_response_body<T: Decoder>(
         let status = status.ok_or_else(|| Status::new(Code::Internal).with_message("missing trailers"))?;
         if !status.is_ok() {
             Err(status)?;
+        } else {
+            trailers.receive(status.into_metadata());
         }
     }))
 }
@@ -633,6 +647,7 @@ mod tests {
             body,
             None,
             usize::MAX,
+            Trailers::new(),
         )
         .expect("streaming");
 
@@ -750,6 +765,7 @@ mod tests {
             stream,
             None,
             usize::MAX,
+            Trailers::new(),
         ))
         .await;
         assert_eq!(frames.len(), 2);
@@ -772,6 +788,7 @@ mod tests {
             stream,
             None,
             usize::MAX,
+            Trailers::new(),
         ))
         .await;
         assert_eq!(frames.len(), 2);
@@ -799,6 +816,7 @@ mod tests {
             stream,
             None,
             usize::MAX,
+            Trailers::new(),
         ))
         .await;
         assert_eq!(frames.len(), 2);
@@ -855,7 +873,14 @@ mod tests {
     #[tokio::test]
     async fn oversized_message_ends_response_with_status() {
         let stream = Streaming::new(futures_util::stream::iter([Ok(1), Ok(2)]));
-        let frames = frames(create_encode_response_body(I32Encoder, stream, None, 3)).await;
+        let frames = frames(create_encode_response_body(
+            I32Encoder,
+            stream,
+            None,
+            3,
+            Trailers::new(),
+        ))
+        .await;
         assert_eq!(frames.len(), 1);
         let trailers = frames[0].as_ref().unwrap().trailers_ref().unwrap();
         assert_resource_exhausted::<()>(
@@ -948,9 +973,15 @@ mod tests {
         );
         assert!(requests.next().await.is_none());
 
-        let mut responses =
-            create_decode_response_body(I32Decoder, &HeaderMap::default(), body(), None, 4)
-                .unwrap();
+        let mut responses = create_decode_response_body(
+            I32Decoder,
+            &HeaderMap::default(),
+            body(),
+            None,
+            4,
+            Trailers::new(),
+        )
+        .unwrap();
         assert_eq!(responses.try_next().await.unwrap(), Some(1));
         assert_resource_exhausted(
             responses.try_next().await,
@@ -965,6 +996,7 @@ mod tests {
             None,
             3,
             &KnownError::default(),
+            &Trailers::new(),
         )
         .await;
         assert_resource_exhausted(res, "received message larger than max (4 vs. 3)");
@@ -1074,12 +1106,41 @@ mod tests {
             let mut stream = if is_request {
                 create_decode_request_body(I32Decoder, body, None, 3)
             } else {
-                create_decode_response_body(I32Decoder, &HeaderMap::new(), body, None, 3).unwrap()
+                create_decode_response_body(
+                    I32Decoder,
+                    &HeaderMap::new(),
+                    body,
+                    None,
+                    3,
+                    Trailers::new(),
+                )
+                .unwrap()
             };
             let status = stream.try_next().await.unwrap_err();
             assert_eq!(status.code(), Code::ResourceExhausted);
             assert_eq!(Arc::strong_count(&dropped), 1, "request: {is_request}");
             assert!(stream.next().await.is_none());
         }
+    }
+
+    /// The headers of a response without messages are its trailers too.
+    #[tokio::test]
+    async fn trailers_only_response_trailers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("grpc-status", "0".parse().unwrap());
+        headers.insert("x-count", "0".parse().unwrap());
+        let trailers = Trailers::new();
+        let mut stream = create_decode_response_body(
+            ProstCodec::<TestMsg, TestMsg>::default().decoder(),
+            &headers,
+            Body::empty(),
+            None,
+            usize::MAX,
+            trailers.clone(),
+        )
+        .unwrap();
+        assert_eq!(stream.try_next().await.unwrap(), None);
+        assert_eq!(trailers.metadata().len(), 1);
+        assert_eq!(trailers.get("x-count").as_deref(), Some("0"));
     }
 }
