@@ -6,12 +6,19 @@ use std::{
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use futures_util::{Stream, StreamExt, ready};
+use futures_util::{
+    Stream, StreamExt,
+    future::{Either, select},
+    ready,
+};
 use http_body_util::{BodyExt, StreamBody};
 use hyper::{HeaderMap, body::Frame};
 use poem::Body;
 use sync_wrapper::SyncStream;
-use tokio::time::{Instant, timeout_at};
+use tokio::{
+    sync::oneshot,
+    time::{Instant, timeout_at},
+};
 
 use crate::{
     Code, CompressionEncoding, Status, Streaming,
@@ -19,7 +26,7 @@ use crate::{
     client::BoxBody,
     codec::{Decoder, Encoder},
     timeout::KnownError,
-    transport_error::{request_body_error, response_body_error},
+    transport_error::{CallEnded, request_body_error, response_body_error},
 };
 
 /// The default limit on the size of a received message, as in the other gRPC
@@ -288,23 +295,53 @@ impl RequestError {
     }
 }
 
+/// Tells the body of a streaming request that the call is over when dropped.
+///
+/// Once the response has begun, hyper sends the request to its end, whether
+/// the response is still read or not: the server would wait for messages, and
+/// the stream stay open, for as long as the caller's input does.
+pub(crate) struct CallGuard {
+    _end: oneshot::Sender<()>,
+}
+
+/// Resolves when the [`CallGuard`] is dropped.
+pub(crate) struct CallEnd(oneshot::Receiver<()>);
+
+pub(crate) fn call_guard() -> (CallGuard, CallEnd) {
+    let (tx, rx) = oneshot::channel();
+    (CallGuard { _end: tx }, CallEnd(rx))
+}
+
 /// Encodes the messages of a streaming request.
 ///
 /// An error from `stream`, or a message that fails to encode, ends the body
 /// with an error, which resets the HTTP/2 stream: ending it cleanly would make
 /// the server take the messages sent so far for the whole input. The error is
 /// stored in `error`.
+///
+/// So does the end of the call, `call_end`. It is only seen when hyper polls
+/// the body, which it doesn't while the server leaves no room in the
+/// flow-control window for the messages before.
 pub(crate) fn create_encode_request_body<T: Encoder>(
     mut encoder: T,
     mut stream: Streaming<T::Item>,
     compression: Option<CompressionEncoding>,
     max_message_size: usize,
     error: RequestError,
+    mut call_end: CallEnd,
 ) -> Body {
     let stream = async_stream::stream! {
         let mut buf = BytesMut::new();
 
-        while let Some(item) = stream.next().await {
+        loop {
+            let item = match select(&mut call_end.0, stream.next()).await {
+                Either::Left(_) => {
+                    yield Err(IoError::other(CallEnded::new()));
+                    break;
+                }
+                Either::Right((Some(item), _)) => item,
+                Either::Right((None, _)) => break,
+            };
             let status = match item {
                 Ok(message) => {
                     match encode_data_frame(&mut encoder, &mut buf, message, compression, max_message_size).await {
@@ -775,12 +812,14 @@ mod tests {
     async fn failed_encode_ends_request_with_error() {
         let stream = Streaming::new(futures_util::stream::iter([Ok(1), Ok(-1), Ok(2)]));
         let error = RequestError::default();
+        let (_guard, call_end) = call_guard();
         let frames = frames(create_encode_request_body(
             I32Encoder,
             stream,
             None,
             usize::MAX,
             error.clone(),
+            call_end,
         ))
         .await;
         assert_eq!(frames.len(), 2);
@@ -830,12 +869,14 @@ mod tests {
     async fn oversized_message_ends_request_with_error() {
         let stream = Streaming::new(futures_util::stream::iter([Ok(1), Ok(2)]));
         let error = RequestError::default();
+        let (_guard, call_end) = call_guard();
         let frames = frames(create_encode_request_body(
             I32Encoder,
             stream,
             None,
             3,
             error.clone(),
+            call_end,
         ))
         .await;
         assert_eq!(frames.len(), 1);

@@ -42,6 +42,7 @@ This changelog also covers `poem-grpc-build` 0.6.0.
 - Answer a gRPC request to a method its service doesn't have with HTTP 200 and `grpc-status: 12` (`Unimplemented`), as the gRPC spec requires, instead of an HTTP 404. A request to an unknown service still gets the 404, which clients report as `Unimplemented`, so that `RouteGrpc` leaves other paths to other routes.
 - Ignore the case and the parameters of a content type in the default `Codec::check_content_type`. A generated server with several codecs took a request with `application/json; charset=utf-8` or `application/grpc+json; charset=utf-8` for protobuf.
 - Require h2 0.4.21, which remembers more of the streams it has reset. With an older one, a server answering many calls before their end, e.g. to an unknown path, with a wrong `content-type` or with a message that is too large, closed the connection (`GOAWAY ENHANCE_YOUR_CALM`), failing the other calls on it.
+- End the request of a client-streaming or bidirectional call when the call ends, by resetting its HTTP/2 stream with `CANCEL`: when a client-streaming call returns, and when the response stream of a bidirectional one ends or is dropped. The client used to go on sending the messages of its input, so the server's handler waited for them, and the stream stayed open, until the input ended. Code that drops the response stream but relies on the rest of the request being sent must keep reading it to its end. A request the server leaves no flow-control window for is only reset once there is some.
 
 ## Added
 
